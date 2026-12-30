@@ -35,7 +35,7 @@ test('MCP server supports initialize, notifications/initialized, ping, tools/lis
     assert.equal(initRes.id, 1)
     assert.equal(initRes.result.protocolVersion, '2024-11-05')
     assert.equal(initRes.result.serverInfo.name, 'dsh-soul')
-    assert.equal(initRes.result.serverInfo.version, '3.5.0')
+    assert.equal(initRes.result.serverInfo.version, '4.0.0')
     assert.ok(initRes.result.capabilities.tools)
     assert.ok(initRes.result.capabilities.resources)
 
@@ -50,7 +50,16 @@ test('MCP server supports initialize, notifications/initialized, ping, tools/lis
 
     const toolsRes = await server.handleMessage({ jsonrpc: '2.0', id: 3, method: 'tools/list' })
     const toolNames = toolsRes.result.tools.map(tool => tool.name)
-    assert.deepEqual(toolNames, ['soul_recall', 'soul_absorb', 'soul_heal', 'soul_fork'])
+    assert.deepEqual(toolNames, [
+      'soul_recall',
+      'soul_absorb',
+      'soul_heal',
+      'soul_fork',
+      'soul_reflex',
+      'soul_check_error',
+      'soul_working_frame',
+      'soul_tx',
+    ])
 
     const resList = await server.handleMessage({ jsonrpc: '2.0', id: 4, method: 'resources/list' })
     assert.equal(resList.result.resources.length, 1)

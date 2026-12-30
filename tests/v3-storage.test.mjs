@@ -166,8 +166,8 @@ test('Store sets busy_timeout=5000, supports readOnly mode without migrations', 
   const dbPath = join(dir, 'ro.sqlite')
   const rw = new Store(dbPath)
   try {
-    assert.equal(SCHEMA_VERSION, 11)
-    assert.equal(rw.db.prepare('PRAGMA user_version').get().user_version, 11)
+    assert.equal(SCHEMA_VERSION, 12)
+    assert.equal(rw.db.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION)
     assert.equal(rw.db.prepare('PRAGMA busy_timeout').get().timeout, 5000)
     rw.recordNodes('p', { nodes: [{ id: 'n1', kind: 'decision', claim: '决定使用 SQLite WAL 模式' }] })
   } finally { rw.close() }

@@ -4,6 +4,7 @@ import { localHashEmbed } from './embedder.js'
 import { GngTopology } from './gng.js'
 import { shouldAbstainPpr } from './submodular.js'
 import { formatStressedPrefix } from './healer.js'
+import { formatConsensusBadge } from './consensus.js'
 
 export const RRF_K = 60
 const MAX_VEC_CACHE = 64
@@ -499,7 +500,16 @@ export function rankedRecall(
     || (Number(!!a.node.valid_to || a.node.state === 'stale') - Number(!!b.node.valid_to || b.node.state === 'stale'))
     || a.id.localeCompare(b.id))
 
-  const top = scored.slice(0, limit)
+  const top = scored.slice(0, limit).map(entry => {
+    const consensusBadge = formatConsensusBadge(entry.node)
+    if (!consensusBadge) return entry
+    const combinedBadge = [consensusBadge, entry.badge].filter(Boolean).join(' ')
+    return {
+      ...entry,
+      consensusBadge,
+      badge: combinedBadge,
+    }
+  })
   const mode = hasVec ? 'rrf-3ch' : 'rrf-2ch'
   const trace = {
     query: qText,

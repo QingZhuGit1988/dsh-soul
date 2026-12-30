@@ -12,6 +12,8 @@ import { parseSymbolAnchor, symbolHashFor, verifySymbolStaleness } from './symbo
 import { localHashEmbed } from './embedder.js'
 import { GngTopology } from './gng.js'
 import { packSubmodularL0 } from './submodular.js'
+import { recordSessionReads, broadcastInvalidation, tickHlc } from './mesi.js'
+import { recordAgentBelief, envTruthOverride, formatConsensusBadge } from './consensus.js'
 
 /**
  * Session-side memory: buffer raw surface events, then compile them into nodes at turn end.
@@ -130,6 +132,10 @@ export function capture(
     pathsGlob = null,
     admissionGate = true,
     embedTopology = false,
+    agentId = 'dsh',
+    hlc = null,
+    hlcClock = null,
+    privacyTier = 'repo',
   } = {},
 ) {
   const blocks = normalize(events)
@@ -166,6 +172,12 @@ export function capture(
     }
     if (gitSha && !node.git_sha) node.git_sha = gitSha
     if (pathsGlob && !node.paths_glob) node.paths_glob = pathsGlob
+    if (!node.agent_id) node.agent_id = agentId || 'dsh'
+    if (!node.privacy_tier) node.privacy_tier = privacyTier || 'repo'
+    if (!node.hlc) {
+      if (typeof hlc === 'string' && hlc) node.hlc = hlc
+      else if (hlcClock) node.hlc = tickHlc(hlcClock)
+    }
     node.context_text = buildNodeContextText(node)
     unique.set(node.id, node)
   }
@@ -246,7 +258,11 @@ export function capture(
   noveltySalience(store, scope, nodes)
   // Close the validity interval of whatever these claims replace *before* writing, so the old
   // row is already out of the card by the time the new one is projected in the same turn.
-  const supEdges = supersedeConflicts(store, scope, nodes)
+  const supEdges = supersedeConflicts(store, scope, nodes, {
+    sourceAgent: agentId || 'dsh',
+    sourceSession: session,
+    hlc: typeof hlc === 'string' && hlc ? hlc : null,
+  })
   const supersededRootIds = supEdges.filter(e => e.rel === 'supersedes').map(e => e.dst)
   edges.push(...supEdges)
   edges.push(...supersedeArtifacts(store, scope, nodes))
@@ -439,7 +455,12 @@ function canSupersedeKind(newer, older) {
   return false
 }
 
-export function supersedeConflicts(store, scope, nodes, { now = Date.now(), sameTurnKey = null, guardrails = true } = {}) {
+export function supersedeConflicts(
+  store,
+  scope,
+  nodes,
+  { now = Date.now(), sameTurnKey = null, guardrails = true, sourceAgent = 'dsh', sourceSession = null, hlc = null } = {},
+) {
   const candidates = nodes.filter(node => !node.pin || node.kind === 'constraint' || node.source === 'correction')
   if (!candidates.length) return []
   const existing = store.activeNodes(scope)
@@ -489,6 +510,16 @@ export function supersedeConflicts(store, scope, nodes, { now = Date.now(), same
     store.supersede(old, now, by)
     store.log({ scope, action: 'memory_supersede', actor: 'capture', detail: { node: old, by } })
   }
+  if (closed.size > 0) {
+    broadcastInvalidation(store, scope, {
+      sourceAgent: sourceAgent || 'dsh',
+      sourceSession: sourceSession ?? null,
+      nodeIds: [...closed.keys()],
+      reason: 'superseded',
+      maxHops: 2,
+      hlc,
+    })
+  }
   return edges
 }
 
@@ -502,7 +533,7 @@ export function healNode(
   scope,
   nodeId,
   correction,
-  { now = typeof store?.now === 'function' ? store.now() : Date.now(), maxHops = 2, branch = null, gitSha = null, session = null } = {},
+  { now = typeof store?.now === 'function' ? store.now() : Date.now(), maxHops = 2, branch = null, gitSha = null, session = null, sourceAgent = 'dsh', hlc = null } = {},
 ) {
   const target = store.nodeRow(nodeId)
   if (!target || target.scope !== scope) {
@@ -532,6 +563,14 @@ export function healNode(
   }
   store.recordNodes(scope, { nodes: [correctionNode] })
   const wave = propagateSelfHealWave(store, scope, correctionNode, [target], { now, maxHops })
+  broadcastInvalidation(store, scope, {
+    sourceAgent: sourceAgent || 'dsh',
+    sourceSession: session ?? null,
+    nodeIds: [nodeId],
+    reason: `healed: ${bounded(statement, 80)}`,
+    maxHops,
+    hlc,
+  })
   store.log?.({
     scope,
     action: 'soul_heal',
@@ -569,10 +608,16 @@ function supersedeArtifacts(store, scope, nodes, { now = Date.now() } = {}) {
  * Supports symbol-level anchors (`file:path#symbol` with `symbol_hash`) so unrelated-line
  * edits stay fresh while changes to the anchored symbol trigger staleness.
  */
-export function verifyArtifacts(store, scope, hashOf, { limit = 40, readSource = null } = {}) {
+export function verifyArtifacts(store, scope, hashOf, { limit = 40, readSource = null, envOverride = true } = {}) {
   if (typeof hashOf !== 'function' && typeof readSource !== 'function') return []
-  const hasSymHash = store.db.prepare('PRAGMA table_info(node)').all().some(c => c.name === 'symbol_hash')
-  const cols = hasSymHash ? 'id, anchor, hash, symbol_hash' : 'id, anchor, hash'
+  const nodeCols = store.db.prepare('PRAGMA table_info(node)').all()
+  const hasSymHash = nodeCols.some(c => c.name === 'symbol_hash')
+  const hasEnvVerified = nodeCols.some(c => c.name === 'env_verified')
+  const cols = [
+    'id', 'anchor', 'hash',
+    ...(hasSymHash ? ['symbol_hash'] : []),
+    ...(hasEnvVerified ? ['env_verified'] : []),
+  ].join(', ')
   const where = hasSymHash ? '(hash IS NOT NULL OR symbol_hash IS NOT NULL)' : 'hash IS NOT NULL'
   const rows = store.db.prepare(`SELECT ${cols} FROM node WHERE scope=? AND kind='artifact' AND state='active'
     AND valid_to IS NULL AND ${where} AND anchor LIKE 'file:%' ORDER BY seen DESC LIMIT ?`).all(scope, limit)
@@ -583,8 +628,16 @@ export function verifyArtifacts(store, scope, hashOf, { limit = 40, readSource =
       const currentSource = readSource(parsed.filePath)
       if (currentSource === null || currentSource === undefined) continue
       const check = verifySymbolStaleness(row.anchor, row.symbol_hash, currentSource)
-      if (!check.stale) continue
+      if (!check.stale) {
+        if (envOverride && hasEnvVerified && !row.env_verified) {
+          envTruthOverride(store, scope, row.id, { verified: true, reason: 'symbol_hash_verified' })
+        }
+        continue
+      }
       store.markStale(row.id, check.reason || 'symbol_changed')
+      if (envOverride) {
+        envTruthOverride(store, scope, row.id, { verified: false, reason: check.reason || 'symbol_changed' })
+      }
       stale.push(row.id)
       continue
     }
@@ -592,6 +645,9 @@ export function verifyArtifacts(store, scope, hashOf, { limit = 40, readSource =
     const current = hashOf(parsed.filePath || row.anchor.slice(5))
     if (current === null || current === row.hash) continue
     store.markStale(row.id, 'content_changed')
+    if (envOverride) {
+      envTruthOverride(store, scope, row.id, { verified: false, reason: 'content_changed' })
+    }
     stale.push(row.id)
   }
   return stale
@@ -939,6 +995,10 @@ export function attributeTurnReward(store, scope, telemetry = {}) {
     pinnedIds = [],
     now = typeof store?.now === 'function' ? store.now() : Date.now(),
     alpha = undefined,
+    agentId = 'dsh',
+    domain = 'general',
+    hlc = null,
+    recordBelief = true,
   } = telemetry ?? {}
 
   const allIds = [...new Set([...recalled, ...used, ...(Array.isArray(cited) ? cited : []), ...contradictedIds, ...pinnedIds].filter(Boolean))]
@@ -1042,6 +1102,11 @@ export function attributeTurnReward(store, scope, telemetry = {}) {
       const node = byId.get(id)
       if (!node || node.pin || node.state !== 'active') continue
       applyReward(node, -1.0, 'user_correction')
+      if (recordBelief) {
+        const last = updates[updates.length - 1]
+        const qVal = last?.id === node.id ? last.newQ : node.q_value
+        recordAgentBelief(store, scope, { ...node, q_value: qVal }, { agentId, domain, positive: false, weight: 1.0, hlc })
+      }
     }
   }
 
@@ -1056,6 +1121,11 @@ export function attributeTurnReward(store, scope, telemetry = {}) {
       if (!node || node.state !== 'active' || node.valid_to != null) continue
       const isCitedOrUsed = citedSet.has(id) || usedSet.has(id)
       applyReward(node, isCitedOrUsed ? 1.0 : 0.75, citedSet.has(id) ? 'cited_verify_pass' : 'verify_pass')
+      if (recordBelief) {
+        const last = updates[updates.length - 1]
+        const qVal = last?.id === node.id ? last.newQ : node.q_value
+        recordAgentBelief(store, scope, { ...node, q_value: qVal }, { agentId, domain, positive: true, weight: 1.0, hlc })
+      }
     }
   } else if (complete && toolErrors === 0 && corrections === 0) {
     // 4) Clean turn (+0.35) -> entity-matched `used` or `cited` nodes
@@ -1189,7 +1259,7 @@ function axiomsToText(axioms) {
 export function buildFrozenL0(
   store,
   scope,
-  { budgetTokens = 550, branch = '*', handoff = null, axioms = null, sessionId = null, submodular = true } = {},
+  { budgetTokens = 550, branch = '*', handoff = null, axioms = null, sessionId = null, submodular = true, recordReads = false, agentId = 'dsh' } = {},
 ) {
   const budget = Math.max(120, Math.floor(Number(budgetTokens) || 550))
   const pinCap = Math.floor((budget * 300) / 550)
@@ -1321,6 +1391,11 @@ export function buildFrozenL0(
 
   const text = sections.join('\n\n')
   const tokens = text ? estTokens(text) : 0
+  if (recordReads && sessionId && nodeIds.length) {
+    const idSet = new Set(nodeIds)
+    const selectedNodes = [...pinned, ...unpinned].filter(n => idSet.has(n.id))
+    recordSessionReads(store, scope, sessionId, agentId, selectedNodes)
+  }
   return {
     text,
     tokens,
@@ -1436,6 +1511,9 @@ export function recall(
     queryVec = null,
     embedder = null,
     now = typeof store?.now === 'function' ? store.now() : Date.now(),
+    sessionId = null,
+    agentId = 'dsh',
+    recordMesi = true,
   } = {},
 ) {
   let direct = []
@@ -1561,6 +1639,9 @@ export function recall(
       }),
     }
   }
+  if (hybrid && recordMesi && sessionId && hits.length) {
+    recordSessionReads(store, scope, sessionId, agentId, hits)
+  }
   setLastRecallTrace(store, scope, whyTrace)
 
   // v3 metadata (q_value, branch, session/seq, scores, whyTrace) is opt-in so the default
@@ -1584,7 +1665,7 @@ export function recall(
   }
 }
 
-const V3_ONLY_FIELDS = ['q_value', 'branch', 'session', 'seq', 'stale_check', 'needsVerify', 'superseded_by', 'scores']
+const V3_ONLY_FIELDS = ['q_value', 'branch', 'session', 'seq', 'stale_check', 'needsVerify', 'superseded_by', 'scores', 'consensusBadge']
 function stripV3Meta(item) {
   const out = { ...item }
   for (const key of V3_ONLY_FIELDS) delete out[key]
@@ -1661,6 +1742,8 @@ function describe(row, dynamicsView, contradictions, scoreById) {
   if (row.session && Number.isInteger(row.seq) && row.seq >= 0) base.source = { session: row.session, seq: row.seq }
   const scores = scoreById?.get(row.id)
   if (scores) base.scores = scores
+  const badge = formatConsensusBadge(row)
+  if (badge) base.consensusBadge = badge
   const entry = dynamicsView?.byId.get(row.id)
   return entry ? { ...base, A: Number(entry.A.toFixed(3)), need: Number(entry.need.toFixed(2)), deg: entry.deg, core: entry.core } : base
 }

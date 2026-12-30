@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -40,11 +40,18 @@ import { defaultMirrorPath, repoMirrorPath, syncMirror, readRepoAxioms, exportAg
 import {
   formatStatus, formatRecall, formatWhy, formatDoctor, formatEvolveDiff,
   formatMemRevs, formatMemRevDiff, formatBranches,
+  formatMesiEvents, formatMemTxList, formatConsensusSummary, formatHyperedges, formatCrdtMerge,
 } from './src/format.js'
 import { runDream, DreamScheduler, recordWorkflowTrace } from './src/dream.js'
 import { createReflexSessionState, collectReflexHints, formatReflexBlock } from './src/reflex.js'
 import { matchAntibody, recordAntibody, formatAntibodyHint } from './src/antibody.js'
 import { emptyWorkingFrame, extractWorkingFrameDelta, mergeWorkingFrame } from './src/working-frame.js'
+import { recordSessionReads, drainInvalidations } from './src/mesi.js'
+import { beginCognitiveTx, commitCognitiveTx, rollbackCognitiveTx } from './src/mem-tx.js'
+import { betaStats, distinctFamilies, isConsensusAxiom } from './src/consensus.js'
+import { defineHyperedge, evaluateHypergraph, formatHyperedgeHint } from './src/hypergraph.js'
+import { exportCrdtDelta, mergeCrdtDelta } from './src/crdt-sync.js'
+import { projectHostRules } from './src/rules-projection.js'
 
 export const name = 'dsh-soul'
 export const inject = ['tools', 'systemPrompt', 'commands']
@@ -164,7 +171,7 @@ const HELP = `DSH Soul — 真实宿主 harness 演化（单变量编辑 / 真�
 
 记忆默认开启，演化默认关闭。演化需显式配置 mode: 'evolve' 或 evolution.enabled: true 与 provider/model；旧 enabled 仍作为演化开关。`
 
-const SOUL_HELP = `## dsh-soul v3.5 Commands
+const SOUL_HELP = `## dsh-soul v4.0 Commands
 - \`/soul\` | \`/soul status\` — concise status (mode, scope/branch, node counts, frozen L0 tokens, Auto-Dream, watch)
 - \`/soul why\` — glass-box provenance & score breakdown (BM25 | PPR | Decay A | Utility Q) of last recall
 - \`/soul add <claim> [--pin] [--glob <g>] [--branch]\` — add a human memory node
@@ -173,7 +180,13 @@ const SOUL_HELP = `## dsh-soul v3.5 Commands
 - \`/soul forget <id> [reason]\` — retire & create an anti-relearning tombstone
 - \`/soul restore <id>\` — restore a retired/tombstoned/stale node and remove its tombstone
 - \`/soul promote <id>\` — promote a branch-local memory to repo baseline (\`*\`)
-- \`/soul heal <nodeId> <correction>\` — run 2-hop Self-Heal Wave with conflict guardrails
+- \`/soul heal <nodeId> <correction>\` — run 2-hop Self-Heal Wave with conflict guardrails + MESI broadcast
+- \`/soul tx <begin|commit|rollback|list>\` — MemTX speculative cognitive transactions
+- \`/soul mesi\` — Semantic MESI invalidation events & active reader summary
+- \`/soul consensus [nodeId]\` — Byzantine Bayesian consensus axioms & agent calibration profiles
+- \`/soul hyper <list|add>\` — Conjunctive Firing Hypergraph rules
+- \`/soul export-sync <path>\` | \`/soul import-sync <path>\` — Merkle-CRDT cross-machine sync
+- \`/soul project-rules [--targets agents,claude,cursor] [--dry-run]\` — project rules to host rule files
 - \`/soul fork <branch> [label]\` | \`/soul discard <branch>\` — COW overlay branch fork/discard
 - \`/soul log [n]\` | \`/soul diff <revA> <revB>\` | \`/soul rollback <revId>\` — \`mem_rev\` delta history & rollback
 - \`/soul snapshot [path]\` — WAL-safe SQLite \`VACUUM INTO\` snapshot
@@ -353,6 +366,7 @@ export function apply(ctx, input = {}) {
   const dreamSchedulers = new Map() // scope -> DreamScheduler
   const reflexStates = new Map()   // sid -> reflex session state
   const recentErrorsBySid = new Map() // sid -> Array<{ errorText, paths, tool, at }>
+  const mesiRecordedL0 = new Map() // sid -> signature of frozen L0 nodeIds already flushed to MESI read set
 
   const invalidateFrozenL0 = (scope = null, sid = null) => {
     if (sid !== null && sid !== undefined) {
@@ -993,6 +1007,18 @@ export function apply(ctx, input = {}) {
             turnRecalled.delete(sid)
             turnContradicted.delete(sid)
 
+            // Flush frozen L0 node IDs into MESI read set once per snapshot (outside agent/pre-step).
+            const l0Entry = frozenL0.get(sid)
+            if (l0Entry?.nodeIds?.length) {
+              const l0Sig = `${l0Entry.scope}:${l0Entry.nodeIds.join(',')}`
+              if (mesiRecordedL0.get(sid) !== l0Sig) {
+                safe('mesi_record_l0', () => {
+                  recordSessionReads(store, state.scope, sid, 'dsh', l0Entry.nodeIds)
+                  mesiRecordedL0.set(sid, l0Sig)
+                })()
+              }
+            }
+
             // Working-frame persistence (async-safe, dead_ends survive compaction 100%).
             if (events.length && typeof store.getWorkingFrame === 'function' && typeof store.upsertWorkingFrame === 'function') {
               safe('working_frame_update', () => {
@@ -1043,20 +1069,37 @@ export function apply(ctx, input = {}) {
       completedObject.delete(sid); pendingObject.delete(sid)
       frozenL0.delete(sid); mirrorSyncedSessions.delete(sid)
       turnRecalled.delete(sid); turnContradicted.delete(sid); lastTestFailed.delete(sid)
-      reflexStates.delete(sid); recentErrorsBySid.delete(sid)
+      reflexStates.delete(sid); recentErrorsBySid.delete(sid); mesiRecordedL0.delete(sid)
       collaboration?.end(sid)
     }))
 
-    // ---- Append-Only Reflex & SimHash Antibody on tools/post-execute (v3.5) ---
+    // ---- Append-Only Reflex, SimHash Antibody, MESI & Hypergraph on tools/post-execute (v4.0) ---
     if (config.memory.enabled && isV3) {
       const extractToolPaths = exec => {
         const out = []
-        const args = exec?.args ?? exec?.input ?? {}
-        if (typeof args?.path === 'string' && args.path.trim()) out.push(args.path.trim())
-        if (typeof args?.file_path === 'string' && args.file_path.trim()) out.push(args.file_path.trim())
-        if (typeof args?.target === 'string' && args.target.trim()) out.push(args.target.trim())
-        if (Array.isArray(args?.paths)) {
-          for (const p of args.paths) if (typeof p === 'string' && p.trim()) out.push(p.trim())
+        let args = exec?.arguments ?? exec?.args ?? exec?.input ?? {}
+        if (typeof args === 'string') {
+          const trimmed = args.trim()
+          if (trimmed) {
+            try { args = JSON.parse(trimmed) } catch { args = {} }
+          } else {
+            args = {}
+          }
+        }
+        if (!args || typeof args !== 'object' || Array.isArray(args)) return out
+        const seen = new Set()
+        const push = value => {
+          if (typeof value !== 'string') return
+          const trimmed = value.trim()
+          if (!trimmed || seen.has(trimmed)) return
+          seen.add(trimmed)
+          out.push(trimmed)
+        }
+        for (const key of ['path', 'file_path', 'filePath', 'filename', 'target', 'TargetFile', 'AbsolutePath']) {
+          push(args[key])
+        }
+        if (Array.isArray(args.paths)) {
+          for (const p of args.paths) push(p)
         }
         return out
       }
@@ -1122,6 +1165,21 @@ export function apply(ctx, input = {}) {
               }
             }
           }
+
+          // 3) Semantic MESI Cache Coherence invalidations (append-only, drained once)
+          const mesi = drainInvalidations(store, scope, sid)
+          if (mesi?.formatted) notes.push({ type: 'text', text: mesi.formatted })
+
+          // 4) Conjunctive Firing Hypergraph (append-only)
+          const hyperMatches = evaluateHypergraph(store, scope, {
+            os: process.platform,
+            runtime: process.version,
+            paths,
+            tools: exec.name ? [exec.name] : [],
+            errorText: isErr ? rawText : '',
+          }, { limit: 2, touch: true })
+          const hyperHint = formatHyperedgeHint(hyperMatches)
+          if (hyperHint) notes.push({ type: 'text', text: hyperHint })
         })()
 
         if (!notes.length) return decision
@@ -1303,6 +1361,8 @@ export function apply(ctx, input = {}) {
                   allowEmbed,
                   queryVec,
                   embedder: allowEmbed ? config.memory.embedder : null,
+                  sessionId: isLegacy ? null : sid,
+                  agentId: 'dsh',
                 })
                 if (graph.whyTrace) setLastRecallTrace(store, scope, graph.whyTrace)
 
@@ -1756,8 +1816,8 @@ export function apply(ctx, input = {}) {
 
     // ---- unified /soul CLI command (registered in ALL modes) --------------
     disposers.push(ctx.commands.register({
-      name: 'soul', description: '统一记忆与演化控制面：状态、CRUD、溯源、Auto-Dream、MEMORY.md 镜像与自检',
-      input: { hint: 'status / why / add / edit / pin / unpin / forget / restore / promote / heal / fork / discard / log / diff / rollback / snapshot / recall / dream / sync / init --repo / export-agents / doctor / evolve' },
+      name: 'soul', description: '统一记忆与演化控制面：状态、CRUD、MESI、MemTX、共识、超图、CRDT同步、规则投影与自检',
+      input: { hint: 'status / why / add / edit / pin / unpin / forget / restore / promote / heal / tx / mesi / consensus / hyper / export-sync / import-sync / project-rules / fork / discard / log / diff / rollback / snapshot / recall / dream / sync / init --repo / export-agents / doctor / evolve' },
       recordInput: false,
       handler: trackedCommand(async ({ agent, rawInput, signal }) => {
         try {
@@ -2079,6 +2139,8 @@ export function apply(ctx, input = {}) {
               recordTelemetry: true,
               previousObject: priorObject(sid, scope),
               dynamicsView: config.memory.dynamics ? memoryView(store, scope, { now: Date.now() }) : null,
+              sessionId: isLegacy ? null : sid,
+              agentId: 'dsh',
             })
             if (res.whyTrace) setLastRecallTrace(store, scope, res.whyTrace)
             return { kind: 'success', text: formatRecall(res, { depth: parsed.depth, history: parsed.history }) }
@@ -2141,6 +2203,139 @@ export function apply(ctx, input = {}) {
             const res = syncMirror({ filePath: target, store, scope, branch: git.branch, gitSha: git.gitSha, createIfMissing: true })
             invalidateFrozenL0(scope)
             return { kind: 'success', text: `Initialized in-repo mirror at \`${res.filePath}\` (${res.action}).` }
+          }
+
+          if (verb === 'tx') {
+            const [sub = 'list', ...rest] = args
+            if (sub === 'begin') {
+              const label = rest.join(' ').trim() || null
+              const tx = beginCognitiveTx(store, scope, { agentId: 'dsh', sessionId: sid, parentBranch: git.branch || '*', label })
+              return { kind: 'success', text: `Opened MemTX \`${tx.txId}\` (branch=\`${tx.branchId}\`, parent=\`${tx.parentBranch}\`${label ? `, label: ${label}` : ''}).` }
+            }
+            if (sub === 'commit') {
+              const force = rest.includes('--force')
+              const txId = rest.find(t => !t.startsWith('--'))
+              if (!txId) return { kind: 'error', text: '用法：/soul tx commit <txId> [--force]' }
+              const res = commitCognitiveTx(store, scope, txId, { evidence: force ? { force: true } : {}, sourceAgent: 'dsh' })
+              if (!res.ok) return { kind: 'error', text: `MemTX commit rejected for \`${txId}\`: ${res.reason}. Pass --force or attach test/git/human evidence.` }
+              invalidateFrozenL0(scope)
+              emitTelemetry(sid, scope)
+              return { kind: 'success', text: `Committed MemTX \`${txId}\` (promoted=${res.promoted}, rev=\`${res.revId ?? '-'}\`, invalidated=${res.invalidatedCount ?? 0}).` }
+            }
+            if (sub === 'rollback') {
+              const [txId, ...reasonParts] = rest
+              if (!txId) return { kind: 'error', text: '用法：/soul tx rollback <txId> [reason]' }
+              const reason = reasonParts.join(' ').trim() || 'aborted'
+              const res = rollbackCognitiveTx(store, scope, txId, { reason })
+              if (!res.ok) return { kind: 'error', text: `MemTX rollback failed for \`${txId}\`: ${res.reason ?? 'unknown'}` }
+              invalidateFrozenL0(scope)
+              emitTelemetry(sid, scope)
+              return { kind: 'success', text: `Rolled back MemTX \`${txId}\` (deletedShadow=${res.deletedShadow}${res.antibodyId ? `, antibody=\`${res.antibodyId}\`` : ''}).` }
+            }
+            if (sub === 'list') {
+              const txs = typeof store.listMemTx === 'function' ? store.listMemTx(scope, { limit: 25 }) : []
+              return { kind: 'success', text: formatMemTxList(txs) }
+            }
+            return { kind: 'error', text: '用法：/soul tx <begin [label] | commit <txId> [--force] | rollback <txId> [reason] | list>' }
+          }
+
+          if (verb === 'mesi') {
+            let events = []
+            let readerCount = 0
+            let pendingCount = 0
+            try {
+              events = store.db.prepare('SELECT * FROM mesi_event WHERE scope=? ORDER BY created_at DESC, id DESC LIMIT 20').all(scope)
+              pendingCount = store.db.prepare('SELECT COUNT(*) n FROM mesi_event WHERE scope=? AND delivered=0').get(scope)?.n ?? 0
+              readerCount = store.db.prepare('SELECT COUNT(DISTINCT session_id) n FROM mesi_read_set WHERE scope=?').get(scope)?.n ?? 0
+            } catch (err) { recordError('soul_mesi', err) }
+            return { kind: 'success', text: formatMesiEvents(events, { readerCount, pendingCount }) }
+          }
+
+          if (verb === 'consensus') {
+            const targetId = args[0]
+            if (targetId) {
+              const node = store.nodeRow(targetId)
+              if (!node || node.scope !== scope) return { kind: 'error', text: `未找到节点 \`${targetId}\`。` }
+              const stats = betaStats(node.belief_alpha ?? 2, node.belief_beta ?? 1)
+              const families = distinctFamilies(node.witness_agents ?? [])
+              return { kind: 'success', text: formatConsensusSummary({ node, ...stats, families }) }
+            }
+            const active = store.activeNodes(scope, 500)
+            const axioms = active.filter(n => isConsensusAxiom(n))
+            const profiles = typeof store.listAgentProfiles === 'function' ? store.listAgentProfiles(scope) : []
+            return { kind: 'success', text: formatConsensusSummary({ axioms, profiles }) }
+          }
+
+          if (verb === 'hyper') {
+            const [sub = 'list', ...rest] = args
+            if (sub === 'list') {
+              const edges = typeof store.listHyperedges === 'function' ? store.listHyperedges(scope) : []
+              return { kind: 'success', text: formatHyperedges(edges) }
+            }
+            if (sub === 'add') {
+              let condRaw = ''
+              let threshold = 0.75
+              const actionParts = []
+              for (let i = 0; i < rest.length; i++) {
+                const tok = rest[i]
+                if (tok === '--cond' && i + 1 < rest.length) { condRaw = rest[++i]; continue }
+                if (tok.startsWith('--cond=')) { condRaw = tok.slice('--cond='.length); continue }
+                if (tok === '--threshold' && i + 1 < rest.length) { threshold = Number(rest[++i]); continue }
+                if (tok.startsWith('--threshold=')) { threshold = Number(tok.slice('--threshold='.length)); continue }
+                actionParts.push(tok)
+              }
+              const action = actionParts.join(' ').trim()
+              const conditions = condRaw.split(',').map(s => s.trim()).filter(Boolean)
+              if (!action || !conditions.length) {
+                return { kind: 'error', text: '用法：/soul hyper add <action> --cond <kind:key,...> [--threshold 0.75]' }
+              }
+              const edgeId = `hy-${hash(`${scope}\u0000${action}\u0000${conditions.join(',')}`).slice(0, 12)}`
+              const saved = defineHyperedge(store, scope, { id: edgeId, action, conditions, threshold })
+              return { kind: 'success', text: `Defined hyperedge \`${saved.id}\` (${saved.conditions.length} conditions, threshold=${saved.threshold.toFixed(2)}): ${saved.action}` }
+            }
+            return { kind: 'error', text: '用法：/soul hyper <list | add <action> --cond <kind:key,...> [--threshold 0.75]>' }
+          }
+
+          if (verb === 'export-sync') {
+            const outPath = args[0]
+            if (!outPath) return { kind: 'error', text: '用法：/soul export-sync <path>' }
+            const delta = exportCrdtDelta(store, scope, { sourceAgent: 'dsh' })
+            writeFileSync(outPath, JSON.stringify(delta, null, 2), 'utf8')
+            return { kind: 'success', text: formatCrdtMerge(delta, { direction: 'export', filePath: outPath }) }
+          }
+
+          if (verb === 'import-sync') {
+            const inPath = args[0]
+            if (!inPath) return { kind: 'error', text: '用法：/soul import-sync <path>' }
+            const delta = JSON.parse(readFileSync(inPath, 'utf8'))
+            const res = mergeCrdtDelta(store, scope, delta)
+            invalidateFrozenL0(scope)
+            emitTelemetry(sid, scope)
+            return { kind: 'success', text: formatCrdtMerge(res, { direction: 'import', filePath: inPath }) }
+          }
+
+          if (verb === 'project-rules') {
+            const root = git.repoRoot ?? cwd
+            if (!root) return { kind: 'error', text: '需要项目工作目录。' }
+            let targets = ['agents', 'claude', 'cursor']
+            let dryRun = false
+            for (let i = 0; i < args.length; i++) {
+              const tok = args[i]
+              if (tok === '--dry-run') { dryRun = true; continue }
+              if (tok === '--targets' && i + 1 < args.length) {
+                targets = args[++i].split(',').map(s => s.trim().toLowerCase()).filter(Boolean)
+                continue
+              }
+              if (tok.startsWith('--targets=')) {
+                targets = tok.slice('--targets='.length).split(',').map(s => s.trim().toLowerCase()).filter(Boolean)
+              }
+            }
+            const res = projectHostRules(store, scope, root, { targets, dryRun })
+            const fileSummary = res.files.map(f => `- \`${f.path}\` (${f.action}, ${f.bytes}B)`).join('\n')
+            return {
+              kind: 'success',
+              text: `${dryRun ? '[dry-run] ' : ''}Projected ${res.ruleCount} rule(s) across ${res.files.length} target(s):\n${fileSummary}`,
+            }
           }
 
           if (verb === 'export-agents') {

@@ -1,3 +1,35 @@
+## [4.0.0] - 2026-12-30 — CONVERGENCE（万法合一）：通用多 Agent 事务性共享认知内核
+
+### 跨 Agent 语义缓存一致性与推测式认知事务（Schema v12）
+- **Semantic MESI 缓存一致性总线 (`src/mesi.js`)**：引入混合逻辑时钟（HLC `createHlcClock` / `tickHlc` / `receiveHlc` / `compareHlc`）、跨会话读集追踪（`recordSessionReads`）与 2-hop 反向 `derived` 失效广播（`broadcastInvalidation`）；`tools/post-execute` 仅追加消费一次 `[soul-mesi:INVALIDATE]` 告警（无自我通知、0% KV-Cache 前缀突变）。`agent/pre-step` 保持 **0 同步 SQLite 写入**，L0 读集统一在 `turn/end` 冲刷。
+- **MemTX 推测式认知事务 (`src/mem-tx.js`)**：支持 O(1) `tx:<txId>` COW 影子分支（`activeNodes`/`searchNodeTerms`/`searchNodes` 默认隔离 `tx_id IS NOT NULL` 未提交节点）；提交需满足 `testPass` / `gitCommit` / `humanConfirmed` / `force` 证据闸门；回滚 **0.0%** 幻觉泄漏并自动沉淀 Dead-End 免疫抗体；支持 `cascadeLineageRollback` 级联血缘回滚。
+- **Schema v12 原子无损迁移 (`src/store.js`)**：支持 `v11 -> v12` 与 `v10 -> v12` 原子升级；新增 `mesi_read_set`、`mesi_event`、`mem_tx`、`hyperedge`、`hyperedge_cond`、`agent_profile` 表与 `version`/`agent_id`/`belief_alpha`/`belief_beta`/`witness_agents`/`env_verified`/`privacy_tier`/`hlc`/`tx_id` 列；全部纳入 `mem_rev` 回滚恢复清单。
+
+### 拜占庭贝叶斯共识、合取触发超图与 Merkle-CRDT 同步
+- **拜占庭跨 Agent 贝叶斯共识 (`src/consensus.js`)**：按独立模型家族（`deepseek` / `anthropic` / `openai` / `google` / `human`）防止同族女巫投票刷票；≥2 个独立家族或人类确认触发共识晋升（`[CONSENSUS]`、`q_value >= 0.90`），结合 `agent_profile` 分域校准先验；`envTruthOverride` 以编译器/测试/符号哈希等客观真相覆盖 LLM Assertions（通过标 `[AXIOM]`，推翻则清除徽章并将 `q_value <= 0.10`）。
+- **合取触发超图 (`src/hypergraph.js`)**：支持 `os`、`runtime`、`path`、`dir`、`glob`、`symbol`、`tool`、`err` 多条件加权合取触发（默认阈值 `0.75`）；`tools/post-execute` 命中时追加 `[soul-hyper]`，单条件误触发率 **0.0%**，完整上下文命中率 **100.0%**。
+- **Merkle-CRDT 跨机同步 (`src/crdt-sync.js`)**：基于 SHA-256 Merkle Root、HLC LWW-Element-Set 与 OR-Set 墓碑优先（Remove-Wins）语义实现可交换、严格幂等的离线增量同步（`exportCrdtDelta` / `mergeCrdtDelta`）；严格排除 `privacy_tier = 'personal'` 与未提交影子事务节点，并执行凭据脱敏。
+
+### 零守护进程多宿主集成、零配置 MCP 与通用规则投影
+- **零子进程 Git 作用域解析 (`src/scope-resolver.js`)**：纯 `node:fs` 解析仓库根目录、worktree、分支与 HEAD，与 `projectScope()` / `gitContext()` 逐字节一致。
+- **多宿主 Hook 桥与一键安装器 (`src/hook-bridge.js`, `src/host-installer.js`)**：覆盖 **Claude Code / Cursor / Codex / Antigravity** 四大宿主，支持 `session-start`、`post-tool`、`turn-end`、`pre-compact` 生命周期钩子与非破坏性配置合并（保留用户既有 `mcpServers` 与 Hook）。
+- **通用规则投影 (`src/rules-projection.js`)**：将高置信共享规则幂等投影至 `AGENTS.md`、`CLAUDE.md` 与 `.cursor/rules/soul.mdc`，使用受管标记精确切片，100% 保留用户原有正文（含 `$&`/`$1` 等特殊字符）。
+- **零配置 v4.0 MCP 服务与 `dsh-soul` / `soul` CLI (`src/mcp-server.js`, `bin/dsh-soul.js`)**：`package.json` 同时暴露 `dsh-soul` 与 `soul` 可执行入口；MCP 升级至 **8 工具**（新增 `soul_reflex`、`soul_check_error`、`soul_working_frame`、`soul_tx`），自动基于 `cwd`/`roots/list` 解析作用域并跟踪 `clientInfo.name` 来源；CLI 新增 `hook`、`install`、`sync-export`、`sync-import`、`project-rules`。
+- **统一 `/soul` v4.0 子命令**：新增 `/soul tx <begin|commit|rollback|list>`、`/soul mesi`、`/soul consensus [nodeId]`、`/soul hyper <list|add>`、`/soul export-sync <path>`、`/soul import-sync <path>`、`/soul project-rules [--targets agents,claude,cursor] [--dry-run]`；Stage-1 Auto-Dream 跳过未提交 `tx_id` 影子节点并统计 `openTxCount`。
+
+### DSH `0.4.0-rc.1` 实机 A/B 修复
+- **修复 `tools/post-execute` 路径提取 (`index.js`)**：`extractToolPaths(exec)` 优先读取 `exec?.arguments ?? exec?.args ?? exec?.input` 并安全解析 JSON 字符串参数（同时支持 `path`/`file_path`/`filePath`/`filename`/`target`/`TargetFile`/`AbsolutePath`/`paths[]`），确保 DSH `0.4.0-rc.1` 下实时 `[soul-reflex]`、`[soul-hyper]` 与免疫抗体 `paths_glob` 捕获正常触发。
+- **修复中文约束抽取 (`src/skeleton.js`)**：在 `CONSTRAINT` 正则中加入 `严禁`，确保 `"严禁修改..."` 等高强度指令正确固化为置顶 `constraint`。
+
+### 实测验证（Node 24+，0 npm 运行时依赖）
+- `npm test`：**431 项测试，428 通过、0 失败、3 跳过**（含 `tests/v40-integration.test.mjs`、`v40-storage`、`v40-mesi-tx`、`v40-consensus-hyper`、`v40-crdt-scope`、`v40-universal`）。
+- `bench/latency.mjs`：`agent/pre-step` p50 **`0.02 ms`** / p95 **`0.06 ms`**（0 同步 SQLite 写入）；5,000 节点 `soul_recall` p50 **`5.41 ms`** / p95 **`12.16 ms`**；4× C8 Hook 热态 IPC p95 **`2.50 ms`**。
+- `bench/bilingual-recall.mjs`：60 题零嵌入双语 Recall@5 **`60/60 (100.0%)`**，MRR **`0.856`**，`spanAt` **`30/30`**，`searchIndex` **`30/30`**。
+- `bench/cache-tokens.mjs`：30 轮 System Prefix 字节一致率 **`100.0%`**（0/29 突变），EN/ZH 偏斜 **`14.3%`**，L1 较 JSON 节省 **`77.3%`** Token。
+- `bench/mesi-tx.mjs`（实盘 SQLite v12）：跨 Agent 失效 **`100.0% (1200/1200)`** / `self-notify=0`、MemTX 幻觉泄漏 **`0.0% (0/100)`**、Dead-End 抗体留存 **`100.0% (50/50)`**（broadcast p50/p95 `2.954 / 3.116 ms`，drain p50/p95 `2.080 / 3.054 ms`，单次 tx 批处理 + Windows WAL fsync 落盘）。
+- `bench/consensus-hypergraph.mjs`：500 超图边 p50 **`0.5035 ms`** / p95 **`0.6322 ms`**，单条件误报 **`0.0% (0/200)`**，合取命中 **`100.0% (1000/1000)`**，双家族共识 **`86.56%`**（较单家族 `+11.56 pp`）。
+- `bench/crdt-sync.mjs`（1,000 节点 + 50 抗体 + 25 墓碑）：增量包 **`636.46 KB`**，导出 **`34.38 ms`**，冷合并 **`257.68 ms`**，幂等复并 **`151.93 ms`**，重叠合并 **`341.16 ms`**（`idempotent: true`, `commutative: true`）。
+
 ## [3.5.0] - 2026-12-27 — 反射记忆、免疫抗体、2-Hop 自愈波、拓扑分组与可回滚覆盖层
 
 ### 热路径零往返与免疫记忆

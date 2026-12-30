@@ -530,6 +530,8 @@ function captureNodeSnapshots(store, scope, limit = 500) {
   const rows = store.activeNodes(scope, limit)
   const map = new Map()
   for (const n of rows) {
+    // Never snapshot uncommitted speculative MemTX shadow nodes.
+    if (n.tx_id != null) continue
     map.set(n.id, {
       id: n.id,
       state: n.state,
@@ -595,6 +597,11 @@ export async function runDream({
     let mirror = null
     let lobeSummaries = []
     let compiledGuardrails = []
+    let openTxCount = 0
+
+    if (typeof store.listMemTx === 'function') {
+      try { openTxCount = (store.listMemTx(scope, { state: 'open' }) ?? []).length } catch { openTxCount = 0 }
+    }
 
     if (!dryRun) {
       merged = mergeDuplicates(store, scope)
@@ -637,6 +644,7 @@ export async function runDream({
       workflows,
       lobeSummaries,
       compiledGuardrails,
+      openTxCount,
       mirror,
     }
 

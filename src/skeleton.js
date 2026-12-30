@@ -25,7 +25,7 @@ export const EDGE_RELS = Object.freeze(['derived', 'supersedes', 'related', 'coa
 
 // A standing instruction, not a question or a correction of past work. Kept narrow: a false
 // positive pins unrelated prose into every projection, which is worse than missing one.
-const CONSTRAINT = /(?:不要|不能|(?<![分区告类级识特个性差离辨鉴判甄诀永送拜惜临])别|禁止|必须|只能|只准|不许|务必|记得|(?<![\w-])(?:don't|do not|never|must|only|always)\b)/i
+const CONSTRAINT = /(?:不要|不能|(?<![分区告类级识特个性差离辨鉴判甄诀永送拜惜临])别|严禁|禁止|必须|只能|只准|不许|务必|记得|(?<![\w-])(?:don't|do not|never|must|only|always)\b)/i
 const DECISION = /(?:因为|所以|因此|决定|改成|改用|走.{0,12}而不是|instead of|because|\b(?:decided|decision|set to|is now|changed to|switched to)\b)/i
 const WRITE_TOOL = /^(?:write|edit|apply_patch|create|multiedit|str_replace|insert|write_file|edit_file|replace_file_content|multi_replace_file_content|fs_write|patch_file|save_file)$/i
 const APPLY_PATCH_FILE = /^\*{3}\s+(?:Update|Add|Delete)\s+File:\s*(.+)$/gm

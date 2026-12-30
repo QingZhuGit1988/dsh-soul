@@ -6,7 +6,7 @@ import { segment } from './span-index.js'
 import { prepareGraphSearch } from './graph-search.js'
 import { prepareCues } from './recall-cues.js'
 
-export const SCHEMA_VERSION = 11
+export const SCHEMA_VERSION = 12
 
 /** Retention caps for the two append-only tables. Oldest rows go first. */
 export const MAX_SPANS_PER_SCOPE = 20000
@@ -24,7 +24,77 @@ const RESTORABLE_NODE_COLS = [
   'status', 'stress_reason', 'symbol_hash', 'lobe_id', 'compiled_guardrail',
   'branch', 'paths_glob', 'git_sha', 'context_text', 'terms', 'anchor',
   'hash', 'weight', 'support', 'hits', 'salience', 'seen',
+  'version', 'agent_id', 'belief_alpha', 'belief_beta', 'witness_agents',
+  'env_verified', 'privacy_tier', 'hlc', 'tx_id',
 ]
+
+function normalizeWitnessAgents(value) {
+  let list = []
+  if (Array.isArray(value)) list = value
+  else if (typeof value === 'string' && value.trim()) {
+    const parsed = parseJson(value, null)
+    list = Array.isArray(parsed) ? parsed : [value]
+  }
+  const out = []
+  const seen = new Set()
+  for (const item of list) {
+    const s = String(item ?? '').trim()
+    if (!s || seen.has(s)) continue
+    seen.add(s)
+    out.push(s)
+  }
+  return out
+}
+
+function witnessAgentsJson(value) {
+  return JSON.stringify(normalizeWitnessAgents(value))
+}
+
+function formatHyperedgeRow(row, conditions = []) {
+  if (!row) return null
+  return {
+    id: row.id,
+    scope: row.scope,
+    target_node_id: row.target_node_id ?? null,
+    action: row.action,
+    threshold: Number(row.threshold),
+    q_value: Number(row.q_value),
+    hits: Number(row.hits),
+    agent_id: row.agent_id ?? 'dsh',
+    privacy_tier: row.privacy_tier ?? 'repo',
+    hlc: row.hlc ?? null,
+    updated_at: Number(row.updated_at),
+    conditions,
+  }
+}
+
+function formatMemTxRow(row) {
+  if (!row) return null
+  return {
+    tx_id: row.tx_id,
+    scope: row.scope,
+    branch_id: row.branch_id,
+    parent_branch_id: row.parent_branch_id,
+    agent_id: row.agent_id,
+    session_id: row.session_id ?? null,
+    state: row.state,
+    created_at: Number(row.created_at),
+    closed_at: row.closed_at === null || row.closed_at === undefined ? null : Number(row.closed_at),
+    summary: row.summary ?? null,
+  }
+}
+
+function formatAgentProfileRow(row) {
+  if (!row) return null
+  return {
+    scope: row.scope,
+    agent_id: row.agent_id,
+    domain: row.domain,
+    alpha: Number(row.alpha),
+    beta: Number(row.beta),
+    updated_at: Number(row.updated_at),
+  }
+}
 
 function toFloat32Array(vec) {
   if (!vec) return null
@@ -427,6 +497,75 @@ export class Store {
           created_at INTEGER NOT NULL);
         CREATE INDEX IF NOT EXISTS mem_rev_scope ON mem_rev(scope, created_at);
 
+        -- v12: Multi-agent MESI coherence bus, MemTX speculative transactions,
+        -- associative hyperedges, and agent reliability profiles.
+        CREATE TABLE IF NOT EXISTS mesi_read_set(
+          scope TEXT NOT NULL,
+          session_id TEXT NOT NULL,
+          agent_id TEXT NOT NULL,
+          node_id TEXT NOT NULL,
+          version INTEGER NOT NULL,
+          read_at INTEGER NOT NULL,
+          PRIMARY KEY(scope, session_id, node_id));
+        CREATE INDEX IF NOT EXISTS mesi_read_set_node ON mesi_read_set(scope, node_id);
+
+        CREATE TABLE IF NOT EXISTS mesi_event(
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          scope TEXT NOT NULL,
+          target_session TEXT NOT NULL,
+          source_agent TEXT NOT NULL,
+          node_id TEXT NOT NULL,
+          new_version INTEGER NOT NULL,
+          reason TEXT NOT NULL,
+          hlc TEXT NOT NULL,
+          delivered INTEGER NOT NULL DEFAULT 0,
+          created_at INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS mesi_event_target ON mesi_event(scope, target_session, delivered);
+
+        CREATE TABLE IF NOT EXISTS mem_tx(
+          tx_id TEXT PRIMARY KEY,
+          scope TEXT NOT NULL,
+          branch_id TEXT NOT NULL,
+          parent_branch_id TEXT NOT NULL,
+          agent_id TEXT NOT NULL,
+          session_id TEXT,
+          state TEXT NOT NULL DEFAULT 'open',
+          created_at INTEGER NOT NULL,
+          closed_at INTEGER,
+          summary TEXT);
+        CREATE INDEX IF NOT EXISTS mem_tx_scope ON mem_tx(scope, state);
+
+        CREATE TABLE IF NOT EXISTS hyperedge(
+          id TEXT PRIMARY KEY,
+          scope TEXT NOT NULL,
+          target_node_id TEXT,
+          action TEXT NOT NULL,
+          threshold REAL NOT NULL DEFAULT 0.75,
+          q_value REAL NOT NULL DEFAULT 0.8,
+          hits INTEGER NOT NULL DEFAULT 0,
+          agent_id TEXT DEFAULT 'dsh',
+          privacy_tier TEXT NOT NULL DEFAULT 'repo',
+          hlc TEXT,
+          updated_at INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS hyperedge_scope ON hyperedge(scope);
+
+        CREATE TABLE IF NOT EXISTS hyperedge_cond(
+          edge_id TEXT NOT NULL REFERENCES hyperedge(id) ON DELETE CASCADE,
+          kind TEXT NOT NULL,
+          key TEXT NOT NULL,
+          weight REAL NOT NULL DEFAULT 1.0,
+          PRIMARY KEY(edge_id, kind, key));
+        CREATE INDEX IF NOT EXISTS hyperedge_cond_lookup ON hyperedge_cond(kind, key);
+
+        CREATE TABLE IF NOT EXISTS agent_profile(
+          scope TEXT NOT NULL,
+          agent_id TEXT NOT NULL,
+          domain TEXT NOT NULL,
+          alpha REAL NOT NULL DEFAULT 2.0,
+          beta REAL NOT NULL DEFAULT 2.0,
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY(scope, agent_id, domain));
+
         COMMIT;
       `)
       // v9 + v10 columns added idempotently for both fresh and upgraded databases.
@@ -542,6 +681,32 @@ export class Store {
           this.db.exec(`
             UPDATE node SET status = 'healthy' WHERE status IS NULL;
             UPDATE node SET compiled_guardrail = 0 WHERE compiled_guardrail IS NULL;
+          `)
+        }
+        // v11 -> v12 (and v9/v10 -> v12) atomic lossless migration: add MESI/consensus/
+        // privacy/HLC/MemTX columns idempotently and backfill NULL defaults.
+        addColumn('node', 'version', 'INTEGER NOT NULL DEFAULT 1')
+        addColumn('node', 'agent_id', "TEXT DEFAULT 'dsh'")
+        addColumn('node', 'belief_alpha', 'REAL NOT NULL DEFAULT 2.0')
+        addColumn('node', 'belief_beta', 'REAL NOT NULL DEFAULT 1.0')
+        addColumn('node', 'witness_agents', "TEXT NOT NULL DEFAULT '[]'")
+        addColumn('node', 'env_verified', 'INTEGER NOT NULL DEFAULT 0')
+        addColumn('node', 'privacy_tier', "TEXT NOT NULL DEFAULT 'repo'")
+        addColumn('node', 'hlc', 'TEXT')
+        addColumn('node', 'tx_id', 'TEXT')
+        this.db.exec(`
+          CREATE INDEX IF NOT EXISTS node_tx ON node(scope, tx_id);
+          CREATE INDEX IF NOT EXISTS node_hlc ON node(scope, hlc);
+        `)
+        if (version > 0 && version < 12) {
+          this.db.exec(`
+            UPDATE node SET version = 1 WHERE version IS NULL;
+            UPDATE node SET agent_id = 'dsh' WHERE agent_id IS NULL;
+            UPDATE node SET belief_alpha = 2.0 WHERE belief_alpha IS NULL;
+            UPDATE node SET belief_beta = 1.0 WHERE belief_beta IS NULL;
+            UPDATE node SET witness_agents = '[]' WHERE witness_agents IS NULL;
+            UPDATE node SET env_verified = 0 WHERE env_verified IS NULL;
+            UPDATE node SET privacy_tier = 'repo' WHERE privacy_tier IS NULL;
           `)
         }
         this.db.exec(`PRAGMA user_version=${SCHEMA_VERSION}`)
@@ -953,8 +1118,9 @@ export class Store {
         id,scope,kind,claim,terms,anchor,hash,source,seq,pin,valid_from,valid_to,recorded_at,
         weight,support,hits,state,created,seen,session,salience,turn,
         superseded_by,branch,paths_glob,git_sha,event_time,stale_check,q_value,helpful,harmful,last_helpful_at,context_text,
-        status,stress_reason,symbol_hash,lobe_id,compiled_guardrail)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        status,stress_reason,symbol_hash,lobe_id,compiled_guardrail,
+        version,agent_id,belief_alpha,belief_beta,witness_agents,env_verified,privacy_tier,hlc,tx_id)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(id) DO UPDATE SET
           support=support+1, seen=excluded.seen, claim=excluded.claim, terms=excluded.terms,
           hash=COALESCE(excluded.hash, hash), salience=MAX(salience, excluded.salience),
@@ -966,7 +1132,16 @@ export class Store {
           stress_reason=COALESCE(excluded.stress_reason, node.stress_reason),
           symbol_hash=COALESCE(excluded.symbol_hash, node.symbol_hash),
           lobe_id=COALESCE(excluded.lobe_id, node.lobe_id),
-          compiled_guardrail=MAX(COALESCE(node.compiled_guardrail, 0), excluded.compiled_guardrail)
+          compiled_guardrail=MAX(COALESCE(node.compiled_guardrail, 0), excluded.compiled_guardrail),
+          version=MAX(COALESCE(node.version, 1), excluded.version),
+          agent_id=CASE WHEN excluded.agent_id IS NOT NULL AND excluded.agent_id != 'dsh' THEN excluded.agent_id ELSE COALESCE(node.agent_id, excluded.agent_id) END,
+          belief_alpha=COALESCE(node.belief_alpha, excluded.belief_alpha),
+          belief_beta=COALESCE(node.belief_beta, excluded.belief_beta),
+          witness_agents=CASE WHEN excluded.witness_agents != '[]' THEN excluded.witness_agents ELSE COALESCE(node.witness_agents, '[]') END,
+          env_verified=MAX(COALESCE(node.env_verified, 0), excluded.env_verified),
+          privacy_tier=CASE WHEN excluded.privacy_tier IS NOT NULL AND excluded.privacy_tier != 'repo' THEN excluded.privacy_tier ELSE COALESCE(node.privacy_tier, excluded.privacy_tier) END,
+          hlc=COALESCE(excluded.hlc, node.hlc),
+          tx_id=COALESCE(excluded.tx_id, node.tx_id)
         WHERE node.state = 'active'`)
       const written = []
       for (const node of nodes) {
@@ -980,6 +1155,15 @@ export class Store {
         const eventTime = node.event_time != null && Number.isFinite(Number(node.event_time)) ? Number(node.event_time) : validFrom
         const qValue = node.q_value != null && Number.isFinite(Number(node.q_value)) ? Math.max(0.05, Math.min(1.0, Number(node.q_value))) : 0.5
         const status = typeof node.status === 'string' && node.status.trim() ? node.status.trim() : 'healthy'
+        const version = node.version != null && Number.isFinite(Number(node.version)) && Number(node.version) >= 1 ? Math.floor(Number(node.version)) : 1
+        const agentId = typeof node.agent_id === 'string' && node.agent_id.trim() ? node.agent_id.trim() : 'dsh'
+        const beliefAlpha = node.belief_alpha != null && Number.isFinite(Number(node.belief_alpha)) ? Number(node.belief_alpha) : 2.0
+        const beliefBeta = node.belief_beta != null && Number.isFinite(Number(node.belief_beta)) ? Number(node.belief_beta) : 1.0
+        const witnessAgents = witnessAgentsJson(node.witness_agents)
+        const envVerified = node.env_verified ? 1 : 0
+        const privacyTier = typeof node.privacy_tier === 'string' && node.privacy_tier.trim() ? node.privacy_tier.trim() : 'repo'
+        const hlc = typeof node.hlc === 'string' && node.hlc.trim() ? node.hlc.trim() : null
+        const txId = typeof node.tx_id === 'string' && node.tx_id.trim() ? node.tx_id.trim() : null
         const res = insert.run(
           node.id, scope, String(node.kind), claim, JSON.stringify(termSet(claim, NODE_TERMS)),
           node.anchor ?? null, node.hash ?? null, node.source ?? null, Number.isFinite(Number(node.seq)) ? Number(node.seq) : 0,
@@ -989,6 +1173,7 @@ export class Store {
           eventTime, node.stale_check ? 1 : 0, qValue, Number(node.helpful) || 0, Number(node.harmful) || 0,
           node.last_helpful_at ?? null, ctxText,
           status, node.stress_reason ?? null, node.symbol_hash ?? null, node.lobe_id ?? null, node.compiled_guardrail ? 1 : 0,
+          version, agentId, beliefAlpha, beliefBeta, witnessAgents, envVerified, privacyTier, hlc, txId,
         )
         if (res.changes > 0) written.push({ id: node.id, scope, claim })
       }
@@ -1085,24 +1270,32 @@ export class Store {
   }
 
   parseNode(row) {
-    return row ? { ...row, terms: parseJson(row.terms, []) } : null
+    return row ? {
+      ...row,
+      terms: parseJson(row.terms, []),
+      witness_agents: normalizeWitnessAgents(row.witness_agents),
+    } : null
   }
 
   /**
    * Live nodes, pinned first then most recently seen. The default window is the configured cap:
    * a narrower window made the oldest fifth of the graph invisible to every lexical lookup.
+   * Excludes uncommitted MemTX shadow nodes (`tx_id IS NOT NULL`) unless `includeTx` or `txId` is set.
    */
-  activeNodes(scope, limit = this.maxNodes, { includeSuperseded = false, includeRetired = false, branch = null } = {}) {
+  activeNodes(scope, limit = this.maxNodes, { includeSuperseded = false, includeRetired = false, branch = null, includeTx = false, txId = null } = {}) {
     let branchSql = ''
-    let args = [scope, limit]
+    const args = [scope]
     if (branch) {
       const chain = this.resolveBranchChain(scope, branch)
       const slots = chain.map(() => '?').join(',')
       branchSql = `AND branch IN (${slots})`
-      args = [scope, ...chain, limit]
+      args.push(...chain)
     }
+    const txSql = includeTx ? '' : (txId ? 'AND (tx_id IS NULL OR tx_id = ?)' : 'AND tx_id IS NULL')
+    if (!includeTx && txId) args.push(String(txId))
+    args.push(limit)
     return this.db.prepare(`SELECT * FROM node WHERE scope=? AND ${includeRetired ? "state IN ('active','retired','stale')" : "state='active'"}
-      ${includeSuperseded ? '' : 'AND valid_to IS NULL'} ${branchSql}
+      ${includeSuperseded ? '' : 'AND valid_to IS NULL'} ${branchSql} ${txSql}
       ORDER BY pin DESC, seen DESC LIMIT ?`).all(...args).map(row => this.parseNode(row))
   }
 
@@ -1248,23 +1441,29 @@ export class Store {
   /**
    * Contextualized FTS5 search over `node_fts(claim, context_text, terms)` with BM25 weights
    * (3.0, 1.5, 1.0). Returns parsed nodes with `.bm` score (lower is better).
+   * Excludes uncommitted MemTX shadow nodes (`tx_id IS NOT NULL`) unless `includeTx` or `txId` is set.
    */
-  searchNodeTerms(scope, queryOrTerms, limit = 12, { includeSuperseded = false, includeRetired = false, branch = null } = {}) {
+  searchNodeTerms(scope, queryOrTerms, limit = 12, { includeSuperseded = false, includeRetired = false, branch = null, includeTx = false, txId = null } = {}) {
     if (limit <= 0) return []
     const rawTokens = Array.isArray(queryOrTerms) ? queryOrTerms : termSet(String(queryOrTerms ?? ''), NODE_TERMS)
     const match = ftsMatchQuery(rawTokens)
     if (!match) return []
     const chain = branch ? this.resolveBranchChain(scope, branch) : null
     const branchSql = chain ? `AND n.branch IN (${chain.map(() => '?').join(',')})` : ''
+    const txSql = includeTx ? '' : (txId ? 'AND (n.tx_id IS NULL OR n.tx_id = ?)' : 'AND n.tx_id IS NULL')
     const sql = `SELECT n.*, bm25(node_fts, 3.0, 1.5, 1.0) AS bm
       FROM node_fts JOIN node n ON n.rowid = node_fts.rowid
       WHERE node_fts MATCH ? AND n.scope = ?
         AND ${includeRetired ? "n.state IN ('active','retired','stale')" : "n.state='active'"}
         ${includeSuperseded ? '' : 'AND n.valid_to IS NULL'}
         ${branchSql}
+        ${txSql}
       ORDER BY bm ASC, n.seen DESC, n.id ASC LIMIT ?`
     const runMatch = m => {
-      const args = chain ? [m, scope, ...chain, limit] : [m, scope, limit]
+      const args = [m, scope]
+      if (chain) args.push(...chain)
+      if (!includeTx && txId) args.push(String(txId))
+      args.push(limit)
       return this.db.prepare(sql).all(...args).map(row => this.parseNode(row))
     }
     try {
@@ -1293,12 +1492,12 @@ export class Store {
    * Contextualized lexical lookup backed by `node_fts` (BM25 weights 3.0, 1.5, 1.0), with
    * automatic term-set fallback when a caller passes tokens FTS cannot express.
    */
-  searchNodes(scope, queryTerms, limit = 12, { includeSuperseded = false, includeRetired = false, branch = null } = {}) {
+  searchNodes(scope, queryTerms, limit = 12, { includeSuperseded = false, includeRetired = false, branch = null, includeTx = false, txId = null } = {}) {
     const wanted = new Set(Array.isArray(queryTerms) ? queryTerms : termSet(String(queryTerms ?? ''), NODE_TERMS))
     if (!wanted.size || limit <= 0) return []
-    const ftsHits = this.searchNodeTerms(scope, [...wanted], limit, { includeSuperseded, includeRetired, branch })
+    const ftsHits = this.searchNodeTerms(scope, [...wanted], limit, { includeSuperseded, includeRetired, branch, includeTx, txId })
     if (ftsHits.length) return ftsHits
-    return this.activeNodes(scope, this.maxNodes * 4, { includeSuperseded, includeRetired, branch })
+    return this.activeNodes(scope, this.maxNodes * 4, { includeSuperseded, includeRetired, branch, includeTx, txId })
       .map(node => {
         const own = new Set(node.terms)
         let shared = 0
@@ -1709,6 +1908,7 @@ export class Store {
           sets.push(`${col}=?`)
           const val = before[col]
           if (col === 'terms' && Array.isArray(val)) args.push(JSON.stringify(val))
+          else if (col === 'witness_agents' && Array.isArray(val)) args.push(witnessAgentsJson(val))
           else args.push(val === undefined ? null : val)
         }
         if ('claim' in before && !('terms' in before) && typeof before.claim === 'string') {
@@ -2067,6 +2267,378 @@ export class Store {
       tombstone: Boolean(tombstone),
       updated_at: updatedAt,
     }
+  }
+
+  // -- MESI coherence bus (v12) --------------------------------------------
+
+  recordMesiRead(scope, sessionId, agentId, nodeId, version = 1, readAt = this.now()) {
+    if (!scope || !sessionId || !nodeId) throw new Error('mesi_read_set 需要 scope, sessionId, nodeId')
+    const sid = String(sessionId)
+    const aid = String(agentId ?? 'dsh')
+    const nid = String(nodeId)
+    const ver = Math.max(1, Math.floor(Number(version) || 1))
+    const ts = Number.isFinite(Number(readAt)) ? Number(readAt) : this.now()
+    this.db.prepare(`INSERT INTO mesi_read_set(scope, session_id, agent_id, node_id, version, read_at)
+      VALUES (?,?,?,?,?,?)
+      ON CONFLICT(scope, session_id, node_id) DO UPDATE SET
+        agent_id=excluded.agent_id,
+        version=excluded.version,
+        read_at=excluded.read_at`)
+      .run(scope, sid, aid, nid, ver, ts)
+    return { scope, session_id: sid, agent_id: aid, node_id: nid, version: ver, read_at: ts }
+  }
+
+  listMesiReaders(scope, nodeId, { excludeSession = null } = {}) {
+    const sql = excludeSession !== null && excludeSession !== undefined
+      ? 'SELECT * FROM mesi_read_set WHERE scope=? AND node_id=? AND session_id != ? ORDER BY read_at DESC'
+      : 'SELECT * FROM mesi_read_set WHERE scope=? AND node_id=? ORDER BY read_at DESC'
+    const args = excludeSession !== null && excludeSession !== undefined
+      ? [scope, String(nodeId), String(excludeSession)]
+      : [scope, String(nodeId)]
+    return this.db.prepare(sql).all(...args).map(row => ({
+      scope: row.scope,
+      session_id: row.session_id,
+      agent_id: row.agent_id,
+      node_id: row.node_id,
+      version: Number(row.version),
+      read_at: Number(row.read_at),
+    }))
+  }
+
+  enqueueMesiEvent(scope, { targetSession, sourceAgent, nodeId, newVersion, reason, hlc, createdAt = this.now() } = {}) {
+    if (!scope || !targetSession || !nodeId) throw new Error('mesi_event 需要 scope, targetSession, nodeId')
+    const tSess = String(targetSession)
+    const sAgent = String(sourceAgent ?? 'dsh')
+    const nid = String(nodeId)
+    const ver = Math.max(1, Math.floor(Number(newVersion) || 1))
+    const rsn = String(reason ?? 'updated')
+    const hlcStr = String(hlc ?? '')
+    const ts = Number.isFinite(Number(createdAt)) ? Number(createdAt) : this.now()
+    const res = this.db.prepare(`INSERT INTO mesi_event(
+      scope, target_session, source_agent, node_id, new_version, reason, hlc, delivered, created_at)
+      VALUES (?,?,?,?,?,?,?,0,?)`)
+      .run(scope, tSess, sAgent, nid, ver, rsn, hlcStr, ts)
+    return {
+      id: Number(res.lastInsertRowid),
+      scope,
+      target_session: tSess,
+      source_agent: sAgent,
+      node_id: nid,
+      new_version: ver,
+      reason: rsn,
+      hlc: hlcStr,
+      delivered: 0,
+      created_at: ts,
+    }
+  }
+
+  drainMesiEvents(scope, targetSession, { limit = 4 } = {}) {
+    const cap = Math.max(0, Math.floor(Number(limit) || 0))
+    if (!scope || !targetSession || cap <= 0) return []
+    const tSess = String(targetSession)
+    return this.tx(() => {
+      const rows = this.db.prepare(`SELECT * FROM mesi_event
+        WHERE scope=? AND target_session=? AND delivered=0
+        ORDER BY id ASC LIMIT ?`).all(scope, tSess, cap)
+      if (!rows.length) return []
+      const slots = rows.map(() => '?').join(',')
+      this.db.prepare(`UPDATE mesi_event SET delivered=1 WHERE id IN (${slots})`).run(...rows.map(r => r.id))
+      return rows.map(row => ({
+        id: Number(row.id),
+        scope: row.scope,
+        target_session: row.target_session,
+        source_agent: row.source_agent,
+        node_id: row.node_id,
+        new_version: Number(row.new_version),
+        reason: row.reason,
+        hlc: row.hlc,
+        delivered: 1,
+        created_at: Number(row.created_at),
+      }))
+    })
+  }
+
+  bumpNodeVersion(nodeId) {
+    if (!nodeId) return null
+    const changes = this.db.prepare('UPDATE node SET version=COALESCE(version, 1)+1 WHERE id=?').run(String(nodeId)).changes ?? 0
+    if (!changes) return null
+    this.bumpGraphEpoch()
+    const row = this.db.prepare('SELECT version FROM node WHERE id=?').get(String(nodeId))
+    return row ? Number(row.version) : null
+  }
+
+  // -- MemTX speculative transactions (v12) --------------------------------
+
+  createMemTx(scope, { txId, branchId, parentBranchId = '*', agentId = 'dsh', sessionId = null, summary = null, createdAt = this.now() } = {}) {
+    if (!scope || !txId || !branchId) throw new Error('mem_tx 需要 scope, txId, branchId')
+    const tid = String(txId)
+    const bid = String(branchId)
+    const pbid = String(parentBranchId ?? '*')
+    const aid = String(agentId ?? 'dsh')
+    const sid = sessionId === null || sessionId === undefined ? null : String(sessionId)
+    const sum = summary === null || summary === undefined ? null : String(summary)
+    const ts = Number.isFinite(Number(createdAt)) ? Number(createdAt) : this.now()
+    this.db.prepare(`INSERT INTO mem_tx(
+      tx_id, scope, branch_id, parent_branch_id, agent_id, session_id, state, created_at, closed_at, summary)
+      VALUES (?,?,?,?,?,?,'open',?,NULL,?)`)
+      .run(tid, scope, bid, pbid, aid, sid, ts, sum)
+    return this.getMemTx(tid)
+  }
+
+  getMemTx(txId) {
+    if (!txId) return null
+    return formatMemTxRow(this.db.prepare('SELECT * FROM mem_tx WHERE tx_id=?').get(String(txId)))
+  }
+
+  listMemTx(scope, { state = null, limit = 50 } = {}) {
+    const cap = Math.max(1, Math.floor(Number(limit) || 50))
+    const rows = state
+      ? this.db.prepare('SELECT * FROM mem_tx WHERE scope=? AND state=? ORDER BY created_at DESC, rowid DESC LIMIT ?').all(scope, String(state), cap)
+      : this.db.prepare('SELECT * FROM mem_tx WHERE scope=? ORDER BY created_at DESC, rowid DESC LIMIT ?').all(scope, cap)
+    return rows.map(formatMemTxRow)
+  }
+
+  closeMemTx(txId, state, { summary = null, closedAt = this.now() } = {}) {
+    if (!txId || !state) return null
+    const tid = String(txId)
+    const sum = summary === null || summary === undefined ? null : String(summary)
+    const ts = Number.isFinite(Number(closedAt)) ? Number(closedAt) : this.now()
+    const changes = this.db.prepare('UPDATE mem_tx SET state=?, closed_at=?, summary=COALESCE(?, summary) WHERE tx_id=?')
+      .run(String(state), ts, sum, tid).changes ?? 0
+    if (!changes) return null
+    return this.getMemTx(tid)
+  }
+
+  listTxNodes(scope, txId) {
+    if (!scope || !txId) return []
+    return this.db.prepare('SELECT * FROM node WHERE scope=? AND tx_id=? ORDER BY seen DESC, rowid DESC')
+      .all(scope, String(txId))
+      .map(row => this.parseNode(row))
+  }
+
+  promoteTxNodes(scope, txId, targetBranch = '*') {
+    if (!scope || !txId) return 0
+    const branch = typeof targetBranch === 'string' && targetBranch.trim() ? targetBranch.trim() : '*'
+    const changes = this.db.prepare('UPDATE node SET branch=?, tx_id=NULL WHERE scope=? AND tx_id=?')
+      .run(branch, scope, String(txId)).changes ?? 0
+    if (changes) this.bumpGraphEpoch()
+    return Number(changes)
+  }
+
+  deleteTxShadow(scope, txId) {
+    if (!scope || !txId) return 0
+    const tid = String(txId)
+    return this.tx(() => {
+      const mDel = this.db.prepare('DELETE FROM mention WHERE scope=? AND node IN (SELECT id FROM node WHERE scope=? AND tx_id=?)')
+        .run(scope, scope, tid).changes ?? 0
+      const eDel = this.db.prepare(`DELETE FROM edge WHERE scope=? AND (
+        src IN (SELECT id FROM node WHERE scope=? AND tx_id=?)
+        OR dst IN (SELECT id FROM node WHERE scope=? AND tx_id=?))`)
+        .run(scope, scope, tid, scope, tid).changes ?? 0
+      const vDel = this.db.prepare('DELETE FROM node_vec WHERE node_id IN (SELECT id FROM node WHERE scope=? AND tx_id=?)')
+        .run(scope, tid).changes ?? 0
+      const nDel = this.db.prepare('DELETE FROM node WHERE scope=? AND tx_id=?')
+        .run(scope, tid).changes ?? 0
+      if (mDel || eDel || vDel || nDel) this.bumpGraphEpoch()
+      return Number(nDel)
+    })
+  }
+
+  // -- Consensus & agent profiles (v12) ------------------------------------
+
+  updateNodeBelief(nodeId, { belief_alpha, belief_beta, witness_agents, env_verified, q_value, hlc } = {}) {
+    if (!nodeId) return null
+    const sets = []
+    const args = []
+    if (belief_alpha !== undefined && Number.isFinite(Number(belief_alpha))) {
+      sets.push('belief_alpha=?')
+      args.push(Number(belief_alpha))
+    }
+    if (belief_beta !== undefined && Number.isFinite(Number(belief_beta))) {
+      sets.push('belief_beta=?')
+      args.push(Number(belief_beta))
+    }
+    if (witness_agents !== undefined) {
+      sets.push('witness_agents=?')
+      args.push(witnessAgentsJson(witness_agents))
+    }
+    if (env_verified !== undefined) {
+      sets.push('env_verified=?')
+      args.push(env_verified ? 1 : 0)
+    }
+    if (q_value !== undefined && Number.isFinite(Number(q_value))) {
+      sets.push('q_value=?')
+      args.push(Math.max(0.05, Math.min(1.0, Number(q_value))))
+    }
+    if (hlc !== undefined) {
+      sets.push('hlc=?')
+      args.push(hlc === null ? null : String(hlc))
+    }
+    if (!sets.length) return this.nodeRow(nodeId)
+    args.push(String(nodeId))
+    const changes = this.db.prepare(`UPDATE node SET ${sets.join(', ')} WHERE id=?`).run(...args).changes ?? 0
+    if (changes) this.bumpGraphEpoch()
+    return this.nodeRow(nodeId)
+  }
+
+  getAgentProfile(scope, agentId, domain = 'general') {
+    if (!scope || !agentId) return null
+    return formatAgentProfileRow(
+      this.db.prepare('SELECT * FROM agent_profile WHERE scope=? AND agent_id=? AND domain=?')
+        .get(scope, String(agentId), String(domain ?? 'general'))
+    )
+  }
+
+  upsertAgentProfile(scope, { agentId, domain = 'general', alpha = 2.0, beta = 2.0, updatedAt = this.now() } = {}) {
+    if (!scope || !agentId) throw new Error('agent_profile 需要 scope 和 agentId')
+    const aid = String(agentId)
+    const dom = String(domain ?? 'general')
+    const a = Number.isFinite(Number(alpha)) ? Number(alpha) : 2.0
+    const b = Number.isFinite(Number(beta)) ? Number(beta) : 2.0
+    const ts = Number.isFinite(Number(updatedAt)) ? Number(updatedAt) : this.now()
+    this.db.prepare(`INSERT INTO agent_profile(scope, agent_id, domain, alpha, beta, updated_at)
+      VALUES (?,?,?,?,?,?)
+      ON CONFLICT(scope, agent_id, domain) DO UPDATE SET
+        alpha=excluded.alpha,
+        beta=excluded.beta,
+        updated_at=excluded.updated_at`)
+      .run(scope, aid, dom, a, b, ts)
+    return this.getAgentProfile(scope, aid, dom)
+  }
+
+  listAgentProfiles(scope) {
+    return this.db.prepare('SELECT * FROM agent_profile WHERE scope=? ORDER BY agent_id ASC, domain ASC')
+      .all(scope)
+      .map(formatAgentProfileRow)
+  }
+
+  // -- Associative hypergraph (v12) ----------------------------------------
+
+  upsertHyperedge(scope, {
+    id: edgeId = null,
+    targetNodeId = null,
+    action,
+    conditions = [],
+    threshold = 0.75,
+    qValue = 0.8,
+    hits = 0,
+    agentId = 'dsh',
+    privacyTier = 'repo',
+    hlc = null,
+    updatedAt = this.now(),
+  } = {}) {
+    if (!scope || typeof scope !== 'string') throw new Error('hyperedge 需要 scope')
+    if (!action || typeof action !== 'string') throw new Error('hyperedge 需要 action')
+    const key = edgeId ? String(edgeId) : id()
+    const target = targetNodeId === null || targetNodeId === undefined ? null : String(targetNodeId)
+    const thr = Number.isFinite(Number(threshold)) ? Number(threshold) : 0.75
+    const q = Math.max(0.05, Math.min(1.0, Number.isFinite(Number(qValue)) ? Number(qValue) : 0.8))
+    const h = Math.max(0, Math.floor(Number(hits) || 0))
+    const aid = typeof agentId === 'string' && agentId.trim() ? agentId.trim() : 'dsh'
+    const tier = typeof privacyTier === 'string' && privacyTier.trim() ? privacyTier.trim() : 'repo'
+    const hlcStr = hlc === null || hlc === undefined ? null : String(hlc)
+    const ts = Number.isFinite(Number(updatedAt)) ? Number(updatedAt) : this.now()
+    const normConds = (Array.isArray(conditions) ? conditions : [])
+      .filter(c => c && c.kind && c.key !== undefined && c.key !== null)
+      .map(c => ({
+        kind: String(c.kind),
+        key: String(c.key),
+        weight: Number.isFinite(Number(c.weight)) ? Number(c.weight) : 1.0,
+      }))
+
+    return this.tx(() => {
+      this.db.prepare(`INSERT INTO hyperedge(
+        id, scope, target_node_id, action, threshold, q_value, hits, agent_id, privacy_tier, hlc, updated_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(id) DO UPDATE SET
+          scope=excluded.scope,
+          target_node_id=excluded.target_node_id,
+          action=excluded.action,
+          threshold=excluded.threshold,
+          q_value=excluded.q_value,
+          hits=excluded.hits,
+          agent_id=excluded.agent_id,
+          privacy_tier=excluded.privacy_tier,
+          hlc=excluded.hlc,
+          updated_at=excluded.updated_at`)
+        .run(key, scope, target, action, thr, q, h, aid, tier, hlcStr, ts)
+      this.db.prepare('DELETE FROM hyperedge_cond WHERE edge_id=?').run(key)
+      const insCond = this.db.prepare(`INSERT OR REPLACE INTO hyperedge_cond(edge_id, kind, key, weight)
+        VALUES (?,?,?,?)`)
+      for (const c of normConds) insCond.run(key, c.kind, c.key, c.weight)
+      const saved = this.db.prepare('SELECT * FROM hyperedge WHERE id=?').get(key)
+      const savedConds = this.db.prepare('SELECT kind, key, weight FROM hyperedge_cond WHERE edge_id=? ORDER BY kind ASC, key ASC')
+        .all(key)
+        .map(c => ({ kind: c.kind, key: c.key, weight: Number(c.weight) }))
+      return formatHyperedgeRow(saved, savedConds)
+    })
+  }
+
+  listHyperedges(scope) {
+    const edges = this.db.prepare('SELECT * FROM hyperedge WHERE scope=? ORDER BY q_value DESC, hits DESC, updated_at DESC').all(scope)
+    if (!edges.length) return []
+    const condsByEdge = new Map()
+    const condRows = this.db.prepare(`SELECT c.edge_id, c.kind, c.key, c.weight
+      FROM hyperedge_cond c JOIN hyperedge h ON h.id = c.edge_id
+      WHERE h.scope=? ORDER BY c.kind ASC, c.key ASC`).all(scope)
+    for (const c of condRows) {
+      const list = condsByEdge.get(c.edge_id)
+      const item = { kind: c.kind, key: c.key, weight: Number(c.weight) }
+      if (list) list.push(item)
+      else condsByEdge.set(c.edge_id, [item])
+    }
+    return edges.map(row => formatHyperedgeRow(row, condsByEdge.get(row.id) ?? []))
+  }
+
+  touchHyperedge(edgeId, { now = this.now(), deltaHits = 1 } = {}) {
+    if (!edgeId) return null
+    const idStr = String(edgeId)
+    const dh = Math.trunc(Number(deltaHits) || 0)
+    const ts = Number.isFinite(Number(now)) ? Number(now) : this.now()
+    const changes = this.db.prepare('UPDATE hyperedge SET hits=MAX(0, hits+?), updated_at=? WHERE id=?')
+      .run(dh, ts, idStr).changes ?? 0
+    if (!changes) return null
+    const row = this.db.prepare('SELECT * FROM hyperedge WHERE id=?').get(idStr)
+    const conds = this.db.prepare('SELECT kind, key, weight FROM hyperedge_cond WHERE edge_id=? ORDER BY kind ASC, key ASC')
+      .all(idStr)
+      .map(c => ({ kind: c.kind, key: c.key, weight: Number(c.weight) }))
+    return formatHyperedgeRow(row, conds)
+  }
+
+  deleteHyperedge(edgeId) {
+    if (!edgeId) return 0
+    return Number(this.db.prepare('DELETE FROM hyperedge WHERE id=?').run(String(edgeId)).changes ?? 0)
+  }
+
+  // -- CRDT sync queries (v12) ---------------------------------------------
+
+  listSyncableNodes(scope, { sinceHlc = null, includeStack = true } = {}) {
+    const clauses = [
+      'scope = ?',
+      'tx_id IS NULL',
+      "COALESCE(privacy_tier, 'repo') != 'personal'",
+    ]
+    const args = [scope]
+    if (!includeStack) {
+      clauses.push("COALESCE(privacy_tier, 'repo') != 'stack'")
+    }
+    if (sinceHlc !== null && sinceHlc !== undefined && String(sinceHlc) !== '') {
+      clauses.push('hlc IS NOT NULL AND hlc > ?')
+      args.push(String(sinceHlc))
+    }
+    return this.db.prepare(`SELECT * FROM node WHERE ${clauses.join(' AND ')} ORDER BY COALESCE(hlc, '') ASC, id ASC`)
+      .all(...args)
+      .map(row => this.parseNode(row))
+  }
+
+  listSyncableAntibodies(scope) {
+    return this.listAntibodies(scope)
+  }
+
+  listSyncableTombstones(scope) {
+    return this.db.prepare('SELECT * FROM tombstone WHERE scope=? ORDER BY created DESC')
+      .all(scope)
+      .map(row => this.parseTombstone(row))
   }
 
   memoryStats(scope) {

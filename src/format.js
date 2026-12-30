@@ -1,5 +1,6 @@
 import { bounded, oneLine } from './util.js'
 import { STRESSED_BADGE } from './healer.js'
+import { formatConsensusBadge } from './consensus.js'
 
 const cleanCell = (value, max = 140) => {
   const s = oneLine(String(value ?? '')).replaceAll('|', '\\|').trim()
@@ -157,7 +158,15 @@ export function formatRecall(result = {}, { depth = 'l1', history = false } = {}
       const kind = cleanCell(item.kind ?? '-', 14)
       const q = fmtNum(item.q_value ?? item.qValue ?? 0.5, 2)
       const status = statusTagsOf(item, { history })
-      const prefix = item?.status === 'stressed' ? `${STRESSED_BADGE} ` : ''
+      const rawConsensus = item?.consensusBadge ?? formatConsensusBadge(item)
+      // Avoid redundantly prefixing `[AXIOM]` onto a plain `[pin]` row when neither
+      // objective env verification nor an explicit consensusBadge is present.
+      const consensus = (rawConsensus === '[AXIOM]' && item?.pin && !item?.env_verified && !item?.consensusBadge)
+        ? ''
+        : rawConsensus
+      const stress = item?.status === 'stressed' ? STRESSED_BADGE : ''
+      const badgeStr = [consensus, stress].filter(Boolean).join(' ')
+      const prefix = badgeStr ? `${badgeStr} ` : ''
       const claim = `${prefix}${cleanCell(item.claim ?? item.text ?? '', level === 'l2' ? 280 : 120)}`
       const src = provenanceOf(item)
       lines.push(`${id} | ${kind} | ${q} | ${status} | ${claim} | ${src}`)
@@ -422,4 +431,142 @@ export function formatBranches(branches = [], currentBranch = '*') {
     lines.push(`\`${cleanCell(id, 40)}\`${mark} | \`${cleanCell(b.parent_branch_id ?? b.parentBranchId ?? '-', 40)}\` | ${cleanCell(b.label ?? '-', 60)}`)
   }
   return lines.join('\n')
+}
+
+/**
+ * Format Semantic MESI invalidation events & active reader summary (`/soul mesi`).
+ */
+export function formatMesiEvents(events = [], { readerCount = 0, pendingCount = null } = {}) {
+  const list = Array.isArray(events) ? events : []
+  const pending = pendingCount ?? list.filter(e => !e.delivered).length
+  const lines = [
+    '## Semantic MESI Coherence Bus',
+    `- Pending Events: ${pending} · Active Readers: ${readerCount}`,
+  ]
+  if (!list.length) {
+    lines.push('_No MESI invalidation events recorded._')
+    return lines.join('\n')
+  }
+  lines.push('', 'id | source | node | version | delivered | reason')
+  lines.push('---|--------|------|---------|-----------|-------')
+  for (const ev of list.slice(0, 20)) {
+    lines.push(
+      `${cleanCell(ev.id ?? '-', 12)} | ${cleanCell(ev.source_agent ?? ev.sourceAgent ?? '-', 16)} | \`${cleanCell(ev.node_id ?? ev.nodeId ?? '-', 24)}\` | v${Number(ev.new_version ?? ev.newVersion ?? 1)} | ${ev.delivered ? 'yes' : 'no'} | ${cleanCell(ev.reason ?? '-', 48)}`,
+    )
+  }
+  return lines.join('\n')
+}
+
+/**
+ * Format MemTX speculative cognitive transaction list (`/soul tx list`).
+ */
+export function formatMemTxList(txs = []) {
+  const list = Array.isArray(txs) ? txs : []
+  if (!list.length) return '## Cognitive Transactions (MemTX)\n_No transactions recorded._'
+  const lines = [
+    '## Cognitive Transactions (MemTX)',
+    'tx_id | state | agent | branch | label | created',
+    '------|-------|-------|--------|-------|--------',
+  ]
+  for (const tx of list.slice(0, 25)) {
+    lines.push(
+      `\`${cleanCell(tx.tx_id ?? tx.txId ?? '-', 24)}\` | ${cleanCell(tx.state ?? '-', 12)} | ${cleanCell(tx.agent_id ?? tx.agentId ?? '-', 14)} | \`${cleanCell(tx.branch_id ?? tx.branchId ?? '-', 28)}\` | ${cleanCell(tx.summary ?? tx.label ?? '-', 32)} | ${fmtTime(tx.created_at ?? tx.createdAt)}`,
+    )
+  }
+  return lines.join('\n')
+}
+
+/**
+ * Format Byzantine Bayesian consensus summary (`/soul consensus [nodeId]`).
+ */
+export function formatConsensusSummary(data = {}) {
+  if (data.node) {
+    const n = data.node
+    const badge = formatConsensusBadge(n) || '(unverified)'
+    const witnesses = Array.isArray(n.witness_agents) ? n.witness_agents : []
+    const lines = [
+      `## Consensus Belief: \`${cleanCell(n.id, 28)}\` ${badge}`,
+      `- Claim: ${cleanCell(n.claim, 160)}`,
+      `- Beta(${fmtNum(n.belief_alpha ?? 2, 2)}, ${fmtNum(n.belief_beta ?? 1, 2)}) · mean=${fmtNum(data.mean, 3)} · uncertainty=${fmtNum(data.uncertainty, 3)}`,
+      `- Q-value: ${fmtNum(n.q_value ?? 0.5, 2)} · env_verified: ${n.env_verified ? 'yes' : 'no'}`,
+      `- Independent Families (${(data.families ?? []).length}): ${(data.families ?? []).join(', ') || 'none'}`,
+      `- Witnesses: ${witnesses.join(', ') || 'none'}`,
+    ]
+    return lines.join('\n')
+  }
+
+  const axioms = Array.isArray(data.axioms) ? data.axioms : []
+  const profiles = Array.isArray(data.profiles) ? data.profiles : []
+  const lines = [
+    '## Byzantine Bayesian Consensus',
+    `- Verified Axioms / Consensus Nodes: ${axioms.length} · Agent Profiles: ${profiles.length}`,
+  ]
+  if (axioms.length) {
+    lines.push('', 'id | badge | Q | env | claim')
+    lines.push('---|-------|---|-----|------')
+    for (const a of axioms.slice(0, 15)) {
+      lines.push(
+        `${cleanCell(a.id, 22)} | ${formatConsensusBadge(a) || '-'} | ${fmtNum(a.q_value ?? 0.5, 2)} | ${a.env_verified ? 'yes' : 'no'} | ${cleanCell(a.claim, 96)}`,
+      )
+    }
+  }
+  if (profiles.length) {
+    lines.push('', 'agent | domain | alpha | beta | mean')
+    lines.push('------|--------|-------|------|-----')
+    for (const p of profiles.slice(0, 15)) {
+      const a = Number(p.alpha ?? 2)
+      const b = Number(p.beta ?? 2)
+      const mean = (a + b) > 0 ? a / (a + b) : 0.5
+      lines.push(`${cleanCell(p.agent_id, 18)} | ${cleanCell(p.domain, 16)} | ${fmtNum(a, 2)} | ${fmtNum(b, 2)} | ${fmtNum(mean, 3)}`)
+    }
+  }
+  if (!axioms.length && !profiles.length) lines.push('_No consensus axioms or agent profiles recorded yet._')
+  return lines.join('\n')
+}
+
+/**
+ * Format Conjunctive Firing Hypergraph rules (`/soul hyper list`).
+ */
+export function formatHyperedges(edges = []) {
+  const list = Array.isArray(edges) ? edges : []
+  if (!list.length) return '## Conjunctive Hypergraph\n_No hyperedges defined._'
+  const lines = [
+    '## Conjunctive Hypergraph',
+    'id | threshold | hits | Q | conditions | action',
+    '---|-----------|------|---|------------|-------',
+  ]
+  for (const e of list.slice(0, 25)) {
+    const conds = Array.isArray(e.conditions)
+      ? e.conditions.map(c => `${c.kind}:${c.key}`).join(', ')
+      : '-'
+    lines.push(
+      `\`${cleanCell(e.id, 20)}\` | ${fmtNum(e.threshold ?? 0.75, 2)} | ${Number(e.hits ?? 0)} | ${fmtNum(e.q_value ?? 0.8, 2)} | ${cleanCell(conds, 48)} | ${cleanCell(e.action, 64)}`,
+    )
+  }
+  return lines.join('\n')
+}
+
+/**
+ * Format Merkle-CRDT export/import summary (`/soul export-sync` & `/soul import-sync`).
+ */
+export function formatCrdtMerge(result = {}, { direction = 'import', filePath = '' } = {}) {
+  const root = String(result.merkleRoot ?? '').slice(0, 16)
+  if (direction === 'export') {
+    const nodes = Array.isArray(result.nodes) ? result.nodes.length : 0
+    const antibodies = Array.isArray(result.antibodies) ? result.antibodies.length : 0
+    const tombstones = Array.isArray(result.tombstones) ? result.tombstones.length : 0
+    return [
+      `## Merkle-CRDT Sync Export`,
+      ...(filePath ? [`- File: \`${cleanCell(filePath, 140)}\``] : []),
+      `- Nodes: ${nodes} · Antibodies: ${antibodies} · Tombstones: ${tombstones}`,
+      `- Merkle Root: \`${root || '-'}\` (0 personal nodes exported)`,
+    ].join('\n')
+  }
+  return [
+    `## Merkle-CRDT Sync Import`,
+    ...(filePath ? [`- File: \`${cleanCell(filePath, 140)}\``] : []),
+    `- Applied: ${result.applied ?? 0} · Skipped: ${result.skipped ?? 0} · Merged Witnesses: ${result.mergedWitnesses ?? 0}`,
+    `- Tombstoned: ${result.tombstoned ?? 0} · Antibodies Merged: ${result.antibodiesMerged ?? 0}`,
+    `- Merkle Root: \`${root || '-'}\``,
+  ].join('\n')
 }

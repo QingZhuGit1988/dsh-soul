@@ -19,8 +19,8 @@ function makeTmpDir(t, prefix = 'soul-v35-storage-') {
 test('fresh v11 schema creates all new tables, indexes, and node columns', () => {
   const store = new Store(':memory:')
   try {
-    assert.equal(SCHEMA_VERSION, 11)
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 11)
+    assert.equal(SCHEMA_VERSION, 12)
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION)
 
     const tables = new Set(
       store.db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(r => r.name)
@@ -112,10 +112,10 @@ test('lossless v10 -> v11 migration preserves existing rows, adds columns with d
     roV10.close()
   }
 
-  // Opening read-write upgrades v10 -> v11 atomically and losslessly
+  // Opening read-write upgrades v10 -> v12 atomically and losslessly
   const rw = new Store(dbPath)
   try {
-    assert.equal(rw.db.prepare('PRAGMA user_version').get().user_version, 11)
+    assert.equal(rw.db.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION)
     assert.equal(rw.epoch(), 7)
 
     const migrated = rw.nodeRow('v10-n1')
@@ -135,10 +135,10 @@ test('lossless v10 -> v11 migration preserves existing rows, adds columns with d
     rw.close()
   }
 
-  // Opening the upgraded v11 DB in readOnly mode succeeds without touching schema
+  // Opening the upgraded DB in readOnly mode succeeds without touching schema
   const roV11 = new Store(dbPath, { readOnly: true })
   try {
-    assert.equal(roV11.db.prepare('PRAGMA user_version').get().user_version, 11)
+    assert.equal(roV11.db.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION)
     assert.equal(roV11.nodeRow('v10-n1')?.status, 'healthy')
     assert.throws(() => roV11.setNodeStatus('v10-n1', 'stressed', 'blocked'))
   } finally {
